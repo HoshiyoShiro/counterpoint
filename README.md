@@ -83,7 +83,28 @@ The server binds `127.0.0.1` only and the API key never leaves the Python proces
 the browser only ever sees model *names*. `--host 0.0.0.0` would expose an unauthenticated
 key-spending endpoint to your network, so don't, unless you know exactly who is on it.
 
+Because starting a run spends your provider keys, the server also refuses anything that
+is not your own page talking to it:
+
+- The `Host` header must be `localhost`, `127.0.0.1` or `[::1]` with the server's port
+  (this blocks DNS-rebinding attacks that would otherwise read your saved transcripts).
+- A request carrying an `Origin` header from any other site gets `403`.
+- Starting a run is `POST /api/stream` with a JSON body, `Origin` required and
+  `Content-Type: application/json`. A plain `GET`, a form post or a cross-site request
+  cannot start one, and cross-site preflights are never granted.
+
+If you pass `--host` with a specific address, that name is allowed too.
+
 Flags: `--port`, `--host`, `--no-browser`.
+
+## Tests
+
+```bash
+python -m unittest
+```
+
+Stdlib only. The tests start the server on a free local port with the model calls
+replaced by a fake, so they need no keys and make no network requests.
 
 ## CLI
 
@@ -228,6 +249,7 @@ likelier to succeed than another wait on the same saturated pool.
 - `providers.py` — provider registry, model routing, retries, `.env` loader
 - `debate.py` — personas, turn loop, convergence, synthesis, transcript writing
 - `server.py` — localhost HTTP + SSE server for the web UI
+- `tests/` — `python -m unittest`, server security checks
 - `static/index.html` — the whole frontend, no build step, no dependencies
 
 `debate.converse(args)` is a generator yielding `meta` / `turn-start` / `turn` /
@@ -241,7 +263,9 @@ the SSE endpoint are both thin consumers of it, so any behaviour change lands in
 | `GET /api/config` | free model ids grouped by provider, modes, defaults |
 | `GET /api/history` | saved runs (name, topic, mode, date, turn count) |
 | `GET /api/history/<name>` | one saved run as JSON |
-| `GET /api/stream?topic=…` | SSE event stream of a live run |
+| `POST /api/stream` | start a run; JSON body (`topic`, `mode`, `rounds`, …), answers with an SSE event stream. Same-origin only |
+
+Every route rejects a foreign `Host` or `Origin` with `403`.
 
 ## Adding a provider
 

@@ -337,7 +337,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const feed = $("feed"), inner = $("feedInner");
-let es = null, sides = {}, seatHue = {}, activeCard = null, running = false;
+let ctl = null, sides = {}, seatHue = {}, activeCard = null, running = false;
 
 // ---- setup -------------------------------------------------------------
 
@@ -420,7 +420,7 @@ function start() {
   inner.innerHTML = "";
   sides = {};
 
-  const q = new URLSearchParams({
+  const body = {
     topic,
     mode: $("mode").value,
     rounds: $("rounds").value,
@@ -431,23 +431,50 @@ function start() {
     temperature: $("temp").value,
     max_tokens: $("maxTok").value,
     no_fallback: $("noFallback").checked ? "1" : "0",
-  });
-  if ($("names").value.trim()) q.set("names", $("names").value.trim());
+  };
+  if ($("names").value.trim()) body.names = $("names").value.trim();
 
   setRunning(true);
-  es = new EventSource("/api/stream?" + q.toString());
-  es.onmessage = (e) => handle(JSON.parse(e.data));
-  es.onerror = () => {
-    // Fires on normal stream close too; only shout if the run never finished.
-    if (es && es.readyState === EventSource.CLOSED && !inner.querySelector(".verdict")) {
-      rule("connection closed before the run finished", true);
+  const mine = ctl = new AbortController();
+  streamRun(body, mine.signal)
+    .catch(err => { if (!mine.signal.aborted) rule(esc(err.message || "connection failed"), true); })
+    .finally(() => { if (ctl === mine) stop(); });
+}
+
+// A run is started with POST (a GET could be triggered by any web page), so
+// EventSource is out; read the same text/event-stream body from fetch instead.
+async function streamRun(body, signal) {
+  const res = await fetch("/api/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) {
+    let msg = res.statusText || "request failed";
+    try { msg = (await res.json()).error || msg; } catch (e) {}
+    throw new Error(msg);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let end;
+    while ((end = buf.indexOf("\n\n")) >= 0) {
+      const frame = buf.slice(0, end);
+      buf = buf.slice(end + 2);
+      if (frame.startsWith("data: ")) handle(JSON.parse(frame.slice(6)));
     }
-    stop();
-  };
+  }
+  // Normal close follows a "done" event, which already stopped the run.
+  if (!inner.querySelector(".verdict")) rule("connection closed before the run finished", true);
 }
 
 function stop() {
-  if (es) { es.close(); es = null; }
+  if (ctl) { ctl.abort(); ctl = null; }
   clearTyping();
   setRunning(false);
 }

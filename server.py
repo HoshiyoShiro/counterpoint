@@ -17,13 +17,16 @@ import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 import debate
 from providers import LLMClient, LLMError, load_env
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
+
+MAX_BODY = 64 * 1024  # a run request is a few hundred bytes
+LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
 
 _models_cache: dict[str, list[str]] = {}
 _models_lock = threading.Lock()
@@ -61,8 +64,17 @@ def clamp_float(value: str | None, lo: float, hi: float, default: float) -> floa
         return default
 
 
-def args_from_query(q: dict[str, list[str]]) -> argparse.Namespace:
-    one = {k: v[0] for k, v in q.items() if v}
+def _text(value) -> str | None:
+    """Scalar JSON value as text; anything structured counts as missing."""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return None
+
+
+def args_from_params(params: dict) -> argparse.Namespace:
+    one = {k: t for k, v in params.items() if (t := _text(v)) is not None}
     mode = one.get("mode", "discuss")
     if mode not in debate.ALL_MODES:
         mode = "discuss"
@@ -124,6 +136,39 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def reject(self, status: int, message: str, extra: dict | None = None) -> None:
+        """Error response that also drops the connection, so an unread request
+        body cannot be mistaken for the next request."""
+        self.close_connection = True
+        body = json.dumps({"error": message}).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def guard(self) -> bool:
+        """Refuse requests that did not come from our own page on this port.
+
+        Host stops DNS rebinding (a foreign name pointing at 127.0.0.1); Origin
+        stops other web pages driving the API from the user's browser.
+        """
+        allowed = self.server.allowed_hosts
+        if (self.headers.get("Host") or "").strip().lower() not in allowed:
+            self.reject(403, "forbidden host")
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            parts = urlparse(origin.strip().lower())
+            if parts.scheme != "http" or parts.netloc not in allowed or parts.path not in ("", "/"):
+                self.reject(403, "forbidden origin")
+                return False
+        return True
+
     def send_file(self, path: Path) -> None:
         if not path.is_file():
             self.send_json({"error": "not found"}, 404)
@@ -142,8 +187,9 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes ----------------------------------------------------------
 
     def do_GET(self) -> None:  # noqa: N802
-        url = urlparse(self.path)
-        route, query = url.path, parse_qs(url.query)
+        if not self.guard():
+            return
+        route = urlparse(self.path).path
 
         if route in ("/", "/index.html"):
             self.send_file(STATIC / "index.html")
@@ -175,9 +221,49 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(json.loads(path.read_text(encoding="utf-8")))
         elif route == "/api/stream":
-            self.stream_debate(args_from_query(query))
+            # Starting a run spends provider keys, so it is never a GET.
+            self.reject(405, "use POST", {"Allow": "POST"})
         else:
             self.send_json({"error": "not found"}, 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self.guard():
+            return
+        if urlparse(self.path).path != "/api/stream":
+            self.reject(404, "not found")
+            return
+        # Browsers always send Origin on POST; a missing one is not our page.
+        if self.headers.get("Origin") is None:
+            self.reject(403, "origin required")
+            return
+        # Only application/json: it cannot be sent cross-origin without a
+        # preflight, which this server never grants.
+        if self.headers.get_content_type() != "application/json":
+            self.reject(415, "content-type must be application/json")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.reject(411, "content-length required")
+            return
+        if length < 0 or length > MAX_BODY:
+            self.reject(413, "request too large")
+            return
+        try:
+            params = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.reject(400, "invalid json")
+            return
+        if not isinstance(params, dict):
+            self.reject(400, "json object expected")
+            return
+        self.stream_debate(args_from_params(params))
+
+    def _method_not_allowed(self) -> None:
+        if self.guard():
+            self.reject(405, "method not allowed", {"Allow": "GET, POST"})
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _method_not_allowed  # noqa: N815
 
     def stream_debate(self, args: argparse.Namespace) -> None:
         if not args.topic:
@@ -214,12 +300,19 @@ class Handler(BaseHTTPRequestHandler):
 
     # HTTP/1.1 keep-alive after a streamed response confuses some browsers.
     def do_HEAD(self) -> None:  # noqa: N802
-        self.send_json({})
+        if self.guard():
+            self.send_json({})
 
 
 def make_server(host: str, port: int) -> ThreadingHTTPServer:
     """Build the HTTP server without starting it (port 0 picks a free port)."""
-    return ThreadingHTTPServer((host, port), Handler)
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    bound = httpd.server_address[1]
+    names = list(LOOPBACK_NAMES)
+    if host not in ("", "0.0.0.0", *LOOPBACK_NAMES):
+        names.append(host)  # an explicit --host stays reachable by that name
+    httpd.allowed_hosts = frozenset(f"{n.lower()}:{bound}" for n in names)
+    return httpd
 
 
 def main() -> int:
