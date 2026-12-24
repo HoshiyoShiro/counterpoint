@@ -217,6 +217,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({})
 
 
+def make_server(host: str, port: int) -> ThreadingHTTPServer:
+    """Build the HTTP server without starting it (port 0 picks a free port)."""
+    return ThreadingHTTPServer((host, port), Handler)
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -238,7 +243,7 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    httpd = ThreadingHTTPServer((opts.host, opts.port), Handler)
+    httpd = make_server(opts.host, opts.port)
     url = f"http://{opts.host}:{opts.port}"
     print(f"\n  Counterpoint -> {url}")
     print("  ctrl-c to stop\n")
